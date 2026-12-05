@@ -54,10 +54,24 @@ CLIENT_ISOLATION_CHECK="yes"  # log ARP neighbors so you can see if clients are 
 AUTO_RECONNECT_EVERY_HOUR="yes"
 RECONNECT_HOURS=1
 
+# --- Log rotation ----------------------------------------------------
+MAX_LOG_BYTES=$((5 * 1024 * 1024))  # 5 MB
+
 # Make sure the log directory exists
 mkdir -p "$(dirname "$LOG_FILE")"
 
+rotate_log_if_needed() {
+    if [ -f "$LOG_FILE" ]; then
+        local size
+        size=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+        if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
+            mv -f "$LOG_FILE" "${LOG_FILE}.1"
+        fi
+    fi
+}
+
 log() {
+    rotate_log_if_needed
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
@@ -238,10 +252,14 @@ force_hourly_reconnect() {
     ps=$(get_power_save)
     log "HOURLY RECONNECT: Wi-Fi power save on $INTERFACE = $ps"
     if [ "$ps" = "on" ]; then
-        log "HOURLY RECONNECT: Power save is ON — disabling it (classic cause of 'gateway OK but clients fail')."
-        iw dev "$INTERFACE" set power_save off 2>&1 | tee -a "$LOG_FILE"
-        sleep 2
-        log "HOURLY RECONNECT: Wi-Fi power save after disable = $(get_power_save)"
+        if [ "$(id -u)" -eq 0 ]; then
+            log "HOURLY RECONNECT: Power save is ON — disabling it."
+            iw dev "$INTERFACE" set power_save off 2>&1 | tee -a "$LOG_FILE"
+            sleep 2
+            log "HOURLY RECONNECT: Wi-Fi power save after disable = $(get_power_save)"
+        else
+            log "HOURLY RECONNECT WARN: Power save is ON, but script is not root — cannot run 'iw set power_save off'."
+        fi
     fi
 
     # --- Confirm Jellyfin binds to 0.0.0.0:8096, not just 127.0.0.1 -------
@@ -252,6 +270,44 @@ force_hourly_reconnect() {
         log "HOURLY RECONNECT WARN: Jellyfin is bound ONLY to 127.0.0.1:$JELLYFIN_PORT — external clients CANNOT connect. Reconfigure Jellyfin to listen on 0.0.0.0:$JELLYFIN_PORT."
     elif [ "$jf_bind_after" = "none" ]; then
         log "HOURLY RECONNECT WARN: Jellyfin port $JELLYFIN_PORT is not listening at all."
+    fi
+}
+
+has_active_jellyfin_clients() {
+    if ! command -v ss >/dev/null 2>&1; then
+        return 1
+    fi
+    local count
+    count=$(ss -tn state established "( sport = :$JELLYFIN_PORT )" 2>/dev/null | tail -n +2 | wc -l)
+    [ "$count" -gt 0 ]
+}
+
+log_wifi_diagnostics() {
+    if command -v iw >/dev/null 2>&1; then
+        local bssid freq bitrate
+        bssid=$(iw dev "$INTERFACE" link 2>/dev/null | awk '/Connected to/{print $3}')
+        freq=$(iw dev "$INTERFACE" link 2>/dev/null | awk '/freq:/{print $2}')
+        bitrate=$(iw dev "$INTERFACE" link 2>/dev/null | awk '/tx bitrate:/{print $3" "$4}')
+        log "TRACE WIFI: bssid=${bssid:-none} freq=${freq:-N/A}MHz tx_bitrate=${bitrate:-N/A}"
+    fi
+}
+
+log_jellyfin_clients() {
+    if command -v ss >/dev/null 2>&1; then
+        local clients
+        clients=$(ss -tn state established "( sport = :$JELLYFIN_PORT )" 2>/dev/null | tail -n +2 | awk '{print $5}' | tr '\n' ' ')
+        if [ -n "$clients" ]; then
+            log "TRACE CLIENTS: established on :$JELLYFIN_PORT -> $clients"
+        else
+            log "TRACE CLIENTS: none established on :$JELLYFIN_PORT"
+        fi
+    fi
+}
+
+send_gratuitous_arp() {
+    local ip="$1"
+    if [ -n "$ip" ] && [ "$ip" != "N/A" ] && command -v arping >/dev/null 2>&1; then
+        arping -U -c 1 -w 1 -I "$INTERFACE" "$ip" >/dev/null 2>&1 || true
     fi
 }
 
@@ -308,11 +364,16 @@ while true; do
         # ---------------------------------------------------------------
         if [ "$jf_reachable" = "yes" ]; then
             JF_DOWN_COUNT=0
+            send_gratuitous_arp "$ip_addr"
             log "OK: Gateway $GATEWAY reachable ($rtt) | IP=$ip_addr | static_ip=$ip_ok | iface=$iface_state carrier=$carrier_state signal=$signal powersave=$power_save | JELLYFIN_OK (run=$jf_run port=$jf_port http=$jf_http bind=$jf_bind reachable=$jf_reachable) | route_ok=yes"
             if [ "$jf_bind" = "127.0.0.1" ]; then
                 log "WARN: Jellyfin is bound ONLY to 127.0.0.1:$JELLYFIN_PORT — external clients CANNOT connect. It must listen on 0.0.0.0:$JELLYFIN_PORT."
             fi
             log_arp_neighbors
+            if [ $((CYCLE % 5)) -eq 1 ]; then
+                log_wifi_diagnostics
+                log_jellyfin_clients
+            fi
         else
             # Gateway is up but Jellyfin is not reachable locally -> clients
             # definitely cannot connect even though Wi-Fi itself is fine.
@@ -347,8 +408,14 @@ while true; do
     if [ "$AUTO_RECONNECT_EVERY_HOUR" = "yes" ]; then
         now=$(date +%s)
         if [ $((now - LAST_HOURLY_RECONNECT)) -ge $((RECONNECT_HOURS * 3600)) ]; then
-            force_hourly_reconnect
-            LAST_HOURLY_RECONNECT=$now
+            if has_active_jellyfin_clients; then
+                log "HOURLY RECONNECT: deferred — active Jellyfin client(s) connected on port $JELLYFIN_PORT."
+                log_jellyfin_clients
+            else
+                log_wifi_diagnostics
+                force_hourly_reconnect
+                LAST_HOURLY_RECONNECT=$now
+            fi
         fi
     fi
 
