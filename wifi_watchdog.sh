@@ -10,7 +10,7 @@ WORK_DIR="/home/robin/Works/wifi-watchdog"
 SCRIPT="$WORK_DIR/wifi_test_reconnect.sh"
 PID_FILE="$WORK_DIR/wifi_watchdog.pid"
 LOG_FILE="$WORK_DIR/wifi_watchdog.log"
-INTERVAL=60
+INTERVAL=3600
 
 mkdir -p "$WORK_DIR"
 
