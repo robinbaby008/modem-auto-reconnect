@@ -1,0 +1,17 @@
+[Unit]
+Description=Wi-Fi Watchdog - monitors Wi-Fi and Jellyfin reachability
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/home/robin/Works/wifi-watchdog
+ExecStart=/bin/bash /home/robin/Works/wifi-watchdog/wifi_watchdog.sh
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/robin/Works/wifi-watchdog/wifi_watchdog.log
+StandardError=append:/home/robin/Works/wifi-watchdog/wifi_watchdog.log
+
+[Install]
+WantedBy=multi-user.target
